@@ -62,6 +62,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".CrashActivity"
+            android:exported="false"
+            android:process=":crash"
+            android:theme="@android:style/Theme.DeviceDefault.Light" />
+
         <service
             android:name=".NavForegroundService"
             android:exported="false"
