@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,6 +87,7 @@ private fun TuruqRootInner(app: TuruqApp, onNavStateChanged: (Boolean) -> Unit) 
     var panel by remember { mutableStateOf(Panel.None) }
     var mapsPrompt by remember { mutableStateOf(!ctx.getSharedPreferences("turuq", 0).getBoolean("maps_prompt_done", false)) }
     var query by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var results by remember { mutableStateOf<List<Place>>(emptyList()) }
@@ -127,7 +129,9 @@ private fun TuruqRootInner(app: TuruqApp, onNavStateChanged: (Boolean) -> Unit) 
     val showHaz by app.settings.showHazards.collectAsState()
     val showTraf by app.settings.showTraffic.collectAsState()
 
-    androidx.activity.compose.BackHandler(enabled = panel != Panel.None || showFrom) { panel = Panel.None; showFrom = false }
+    androidx.activity.compose.BackHandler(enabled = panel != Panel.None || showFrom || searching) {
+        if (searching) { searching = false; focus.clearFocus(); keyboard?.hide() } else { panel = Panel.None; showFrom = false }
+    }
     var lastDark by remember { mutableStateOf(dark) }
     LaunchedEffect(dark, controller) {
         val c = controller ?: return@LaunchedEffect
@@ -269,42 +273,76 @@ private fun TuruqRootInner(app: TuruqApp, onNavStateChanged: (Boolean) -> Unit) 
                         }
                     }
                 } else {
-                    // اقتراحات البحث تظهر فوق الحقل مباشرة
-                    if (results.isNotEmpty()) {
-                        Surface(Modifier.padding(bottom = 8.dp), shape = RoundedCornerShape(16.dp), shadowElevation = 6.dp, color = surf()) {
-                            LazyColumn(Modifier.heightIn(max = 260.dp)) {
-                                items(results) { p ->
-                                    Column(Modifier.fillMaxWidth().clickable { focus.clearFocus(); keyboard?.hide(); skipQuery = true; app.plan(p); results = emptyList(); query = p.name }.padding(14.dp)) {
-                                        Text(p.name, fontWeight = FontWeight.Bold, color = inkc())
-                                        if (p.area.isNotBlank()) Text(p.area, fontSize = 12.sp, color = Color.Gray)
-                                    }
-                                }
-                            }
-                        }
-                    }
                     Row(Modifier.padding(bottom = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("uni" to "🎓 جامعات", "gov" to "🏛 دوائر", "hosp" to "🏥 مستشفيات").forEach { (k, label) ->
                             AssistChip(onClick = {
-                                focus.clearFocus(); keyboard?.hide()
+                                searching = true
                                 scope.launch { results = runCatching { app.api.browse(k, app.here(), query) }.getOrDefault(emptyList()) }
                             }, label = { Text(label, fontSize = 12.sp, maxLines = 1, softWrap = false) },
                                 colors = AssistChipDefaults.assistChipColors(containerColor = surf()))
                         }
                     }
-                    Surface(shape = RoundedCornerShape(28.dp), shadowElevation = 8.dp, color = surf()) {
+                    // شريط البحث: عند الضغط تُفتح شاشة بحث كاملة (الحقل في الأعلى والنتائج تحته) فلا يغطي شيء ما تكتبه
+                    Surface(Modifier.fillMaxWidth().height(56.dp).clickable { searching = true },
+                        shape = RoundedCornerShape(28.dp), shadowElevation = 8.dp, color = surf()) {
+                        Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("🔍", fontSize = 18.sp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(if (query.isBlank()) "إلى أين تريد الذهاب؟" else query,
+                                color = if (query.isBlank()) Color.Gray else inkc(), fontSize = 16.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        // شاشة البحث الكاملة
+        if (searching) {
+            val fr = remember { androidx.compose.ui.focus.FocusRequester() }
+            LaunchedEffect(Unit) { fr.requestFocus() }
+            Surface(Modifier.fillMaxSize(), color = surf()) {
+                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        RoundBtn("✕") { searching = false; focus.clearFocus(); keyboard?.hide() }
+                        Spacer(Modifier.width(10.dp))
                         OutlinedTextField(
                             value = query, onValueChange = { query = it },
                             placeholder = { Text("إلى أين تريد الذهاب؟") },
                             leadingIcon = { Text("🔍") },
                             shape = RoundedCornerShape(28.dp),
-                            singleLine = true, modifier = Modifier.fillMaxWidth(), colors = fieldColors(),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).focusRequester(fr),
+                            colors = fieldColors(),
                             textStyle = androidx.compose.ui.text.TextStyle(fontSize = 16.sp, color = inkc()),
                             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
-                                focus.clearFocus(); keyboard?.hide()
+                                keyboard?.hide()
                                 scope.launch { results = runCatching { app.api.search(query, app.here()) }.getOrDefault(emptyList()) }
                             }),
                             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                         )
+                    }
+                    Row(Modifier.padding(horizontal = 12.dp).padding(bottom = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("uni" to "🎓 جامعات", "gov" to "🏛 دوائر", "hosp" to "🏥 مستشفيات").forEach { (k, label) ->
+                            AssistChip(onClick = {
+                                scope.launch { results = runCatching { app.api.browse(k, app.here(), query) }.getOrDefault(emptyList()) }
+                            }, label = { Text(label, fontSize = 12.sp, maxLines = 1, softWrap = false) },
+                                colors = AssistChipDefaults.assistChipColors(containerColor = tileBg()))
+                        }
+                    }
+                    if (results.isEmpty()) {
+                        Text(if (query.trim().length < 2) "اكتب اسم منطقة أو مكان، أو اختر من الأزرار أعلاه." else "جارٍ البحث… إن لم تظهر نتيجة فجرّب كلمة أقصر.",
+                            Modifier.padding(20.dp), color = Color.Gray)
+                    }
+                    LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                        items(results) { p ->
+                            Column(Modifier.fillMaxWidth().clickable {
+                                focus.clearFocus(); keyboard?.hide(); skipQuery = true
+                                app.plan(p); results = emptyList(); query = p.name; searching = false
+                            }.padding(horizontal = 18.dp, vertical = 12.dp)) {
+                                Text(p.name, fontWeight = FontWeight.Bold, color = inkc())
+                                if (p.area.isNotBlank()) Text(p.area, fontSize = 12.sp, color = Color.Gray)
+                            }
+                        }
                     }
                 }
             }
