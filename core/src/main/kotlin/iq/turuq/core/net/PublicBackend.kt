@@ -142,14 +142,32 @@ class PublicBackend(context: Context, private val http: OkHttpClient, private va
         return sb.toString().trim()
     }
 
+    private val genericWords = listOf("مستشفى", "مركز", "دائرة", "مديرية", "جامعة", "كلية", "معهد", "شارع", "حي", "محلة", "مجمع", "عيادة", "مستوصف", "قسم")
+        .map { norm(it) }.toSet()
+
+    /** الكلمات المميِّزة في الاستعلام (بلا «ال» ولا الكلمات العامة مثل مستشفى)، وكلها يجب أن تظهر في الاسم. */
+    private fun requiredTokens(q: String): List<String> {
+        val all = norm(q).split(' ').map { it.trim().removePrefix("ال") }.filter { it.length >= 2 }
+        val strong = all.filter { it.length >= 3 && it !in genericWords }
+        val pick = if (strong.isNotEmpty()) strong else all
+        return pick.sortedByDescending { it.length }.take(3)
+    }
+
     /** بحث بالاسم داخل OpenStreetMap حول موقعك: يلتقط الدوائر والمستشفيات التي لا يجدها Photon/Nominatim. */
     private fun overpassNameSearch(q: String, near: GeoPoint?): List<Place> {
+        val toks = requiredTokens(q)
+        if (toks.isEmpty() || toks.sumOf { it.length } < 3) return emptyList()
+        val first = overpassByTokens(toks, near)
+        // إن لم نجد بكل الكلمات نكتفي بأطولها (الاسم المميِّز غالباً)
+        return if (first.isEmpty() && toks.size > 1) overpassByTokens(toks.take(1), near) else first
+    }
+
+    private fun overpassByTokens(toks: List<String>, near: GeoPoint?): List<Place> {
         val c = near ?: GeoPoint(33.3152, 44.3661)
-        val r = rx(q)
-        if (r.length < 3) return emptyList()
         val typed = "[~\"^(amenity|office|healthcare|tourism|shop|leisure|building)${'$'}\"~\".\"]"
         val body = listOf("name", "name:ar", "alt_name").joinToString("") { k ->
-            "nwr[\"$k\"~\"$r\",i]$typed(around:150000,${c.lat},${c.lon});"
+            val conds = toks.joinToString("") { t -> "[\"$k\"~\"${rx(t)}\",i]" }
+            "nwr$conds$typed(around:200000,${c.lat},${c.lon});"
         }
         val text = overpass("[out:json][timeout:20];($body);out center 60;") ?: return emptyList()
         val els = json.parseToJsonElement(text).jsonObject["elements"]?.jsonArray ?: return emptyList()
@@ -181,14 +199,16 @@ class PublicBackend(context: Context, private val http: OkHttpClient, private va
         runCatching { remote += photonSearch(qq, near) }
         if (qq.length >= 3) runCatching { remote += nominatimSearch(qq, near) }
         // إن قلّت النتائج نبحث بالاسم مباشرة في بيانات OpenStreetMap (دوائر، مستشفيات، مراكز صحية…)
-        if (qq.length >= 3 && remote.size < 6) runCatching { remote += overpassNameSearch(qq, near) }
+        val toks = requiredTokens(qq)
+        val goodRemote = remote.any { p -> val n = norm(p.name); toks.isNotEmpty() && toks.all { n.contains(it) } }
+        if (qq.length >= 3 && !goodRemote) runCatching { remote += overpassNameSearch(qq, near) }
         val seen = ArrayList<Place>()
         for (p in remote) {
             if (seen.none { norm(it.name) == norm(p.name) && Geo.distanceM(GeoPoint(it.lat, it.lon), GeoPoint(p.lat, p.lon)) < 400.0 }) seen += p
         }
         fun score(p: Place): Double {
             val n = norm(p.name)
-            val match = when { n == nq -> 0.0; n.startsWith(nq) -> 1.0; n.contains(nq) -> 2.0; else -> 3.0 }
+            val match = when { n == nq -> 0.0; n.startsWith(nq) -> 1.0; n.contains(nq) -> 2.0; toks.isNotEmpty() && toks.all { n.contains(it) } -> 2.5; else -> 3.0 }
             val dist = if (near != null) Geo.distanceM(near, GeoPoint(p.lat, p.lon)) / 1000.0 else 0.0
             return match * 100000.0 + dist
         }
